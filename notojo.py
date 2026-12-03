@@ -1,4 +1,4 @@
-from notion_utils import query_notion_database
+from notion_utils import REQUEST_TIMEOUT, notion_session, query_notion_database
 
 import os
 import sys
@@ -19,6 +19,18 @@ def log_error(msg):
     """Log an error message with timestamp to stderr."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     print(f"[{timestamp}] {msg}", file=sys.stderr)
+
+
+# Notion fetch failures seen during this run. Query helpers return empty
+# results on error, so main() checks this to tell "nothing to do" apart
+# from "couldn't reach Notion".
+NOTION_ERRORS = []
+
+
+def log_notion_error(msg):
+    """Log a Notion fetch failure and remember it for this run."""
+    NOTION_ERRORS.append(msg)
+    log_error(msg)
 
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -82,7 +94,7 @@ def query_notion_actions():
         data = query_notion_database(NOTION_ACTION_DATABASE_ID, payload)
         return data.get("results", [])
     except Exception as e:
-        log_error(f"❌ Error querying Notion database for pending actions:\n{e}\n")
+        log_notion_error(f"❌ Error querying Notion database for pending actions:\n{e}\n")
         return []
 
 
@@ -102,7 +114,7 @@ def unscheduled_count():
         data = query_notion_database(NOTION_ACTION_DATABASE_ID, payload)
         return len(data.get("results", []))
     except Exception as e:
-        log_error(f"❌ Error querying Notion database for unscheduled actions:\n{e}\n")
+        log_notion_error(f"❌ Error querying Notion database for unscheduled actions:\n{e}\n")
         return 0
 
 
@@ -124,12 +136,17 @@ def query_notion_waiting():
         data = query_notion_database(NOTION_ACTION_DATABASE_ID, payload)
         return data.get("results", [])
     except Exception as e:
-        log_error(f"❌ Error querying Notion database for waiting items:\n{e}\n")
+        log_notion_error(f"❌ Error querying Notion database for waiting items:\n{e}\n")
         return []
 
 
 def query_stalled_projects():
-    """Finds 'In Progress' projects that have zero 'Next Step' actions."""
+    """Finds 'In Progress' projects that have zero 'Next Step' actions.
+
+    Returns (stalled, unchecked): unchecked lists projects whose check
+    failed. After a network failure the remaining projects are not tried,
+    so an outage costs one timeout instead of one per project.
+    """
     project_payload = {
         "filter": {
             "property": "Project Status",
@@ -140,16 +157,22 @@ def query_stalled_projects():
     try:
         projects = query_notion_database(NOTION_PROJECTS_DATABASE_ID, project_payload).get("results", [])
     except Exception as e:
-        log_error(f"❌ Error querying Projects database: {e}")
-        return []
+        log_notion_error(f"❌ Error querying Projects database: {e}")
+        return [], []
 
     stalled_projects = []
+    unchecked_projects = []
+    network_down = False
 
     for project in projects:
         project_id = project["id"]
         name_prop = project["properties"]["Name"]["title"]
         project_name = "".join([t["plain_text"] for t in name_prop]) if name_prop else "Untitled Project"
-        
+
+        if network_down:
+            unchecked_projects.append(project_name)
+            continue
+
         action_payload = {
             "filter": {
                 "and": [
@@ -166,9 +189,12 @@ def query_stalled_projects():
             if not actions:
                 stalled_projects.append(project_name)
         except Exception as e:
-            log_error(f"❌ Error checking actions for project {project_name}: {e}")
+            log_notion_error(f"❌ Error checking actions for project {project_name}: {e}")
+            unchecked_projects.append(project_name)
+            if isinstance(e, (requests.exceptions.ConnectionError, requests.exceptions.Timeout)):
+                network_down = True
 
-    return stalled_projects
+    return stalled_projects, unchecked_projects
 
 def count_contacts_needing_review():
     """Count Contacts with Needs Review == true."""
@@ -183,7 +209,7 @@ def count_contacts_needing_review():
         data = query_notion_database(NOTION_CONTACTS_DATABASE_ID, payload)
         return len(data.get("results", []))
     except Exception as e:
-        log_error(f"❌ Error querying Contacts needing review:\n{e}\n")
+        log_notion_error(f"❌ Error querying Contacts needing review:\n{e}\n")
         return 0
 
 
@@ -200,7 +226,7 @@ def count_interactions_project_review():
         data = query_notion_database(NOTION_INTERACTIONS_DATABASE_ID, payload)
         return len(data.get("results", []))
     except Exception as e:
-        log_error(f"❌ Error querying Interactions for project review:\n{e}\n")
+        log_notion_error(f"❌ Error querying Interactions for project review:\n{e}\n")
         return 0
 
 
@@ -215,11 +241,11 @@ def get_weekly_goals_markdown():
     url = f"{NOTION_API_URL}/blocks/{NOTION_ACTION_ZONE_PAGE_ID}/children"
 
     try:
-        resp = requests.get(url, headers=headers)
+        resp = notion_session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         data = resp.json()
     except Exception as e:
-        log_error(f"❌ Error fetching Action Zone blocks:\n{e}\n")
+        log_notion_error(f"❌ Error fetching Action Zone blocks:\n{e}\n")
         return None
 
     blocks = data.get("results", [])
@@ -241,11 +267,11 @@ def get_weekly_goals_markdown():
     child_url = f"{NOTION_API_URL}/blocks/{block_id}/children"
 
     try:
-        resp = requests.get(child_url, headers=headers)
+        resp = notion_session.get(child_url, headers=headers, timeout=REQUEST_TIMEOUT)
         resp.raise_for_status()
         child_data = resp.json()
     except Exception as e:
-        log_error(f"❌ Error fetching Weekly Goals child blocks:\n{e}\n")
+        log_notion_error(f"❌ Error fetching Weekly Goals child blocks:\n{e}\n")
         return None
 
     child_blocks = child_data.get("results", [])
@@ -312,7 +338,39 @@ def build_checklist_section(title: str, actions):
 # --------------------
 
 
+# Joplin is local, but can be slow while it syncs. A longer read timeout
+# avoids giving up on a note it is about to save.
+JOPLIN_TIMEOUT = (10, 120)
+
+
+def find_joplin_note(title: str):
+    """Return the id of a note in the to-do folder with this title, or None."""
+    url = f"{JOPLIN_BASE_URL}/folders/{JOPLIN_TODO_FOLDER_ID}/notes"
+    params = {
+        "token": JOPLIN_TOKEN,
+        "fields": "id,title",
+        "order_by": "created_time",
+        "order_dir": "DESC",
+        "limit": 50,
+    }
+    try:
+        resp = requests.get(url, params=params, timeout=JOPLIN_TIMEOUT)
+        resp.raise_for_status()
+        for note in resp.json().get("items", []):
+            if note.get("title") == title:
+                return note.get("id")
+    except Exception as e:
+        log_error(f"❌ Error checking Joplin for an existing note: {redact_joplin_token(str(e))}")
+    return None
+
+
 def create_joplin_note(title: str, body: str):
+    """Create the note unless one with this title exists. Returns its id or None."""
+    existing_id = find_joplin_note(title)
+    if existing_id:
+        log(f"ℹ️ Joplin note '{title}' already exists (id: {existing_id}); not creating another.")
+        return existing_id
+
     notes_url = f"{JOPLIN_BASE_URL}/notes"
     params = {"token": JOPLIN_TOKEN}
     payload = {
@@ -322,16 +380,28 @@ def create_joplin_note(title: str, body: str):
     }
 
     try:
-        resp = requests.post(notes_url, params=params, json=payload)
+        resp = requests.post(notes_url, params=params, json=payload, timeout=JOPLIN_TIMEOUT)
         resp.raise_for_status()
-        data = resp.json()
-        note_id = data.get("id")
+        note_id = resp.json().get("id")
+        if not note_id:
+            log_error("❌ Joplin did not return an id for the new note.")
+            return None
         log(f"✅ Created Joplin note with id: {note_id}")
+        return note_id
+    except requests.exceptions.Timeout:
+        # Joplin may have saved the note without answering in time.
+        note_id = find_joplin_note(title)
+        if note_id:
+            log(f"✅ Created Joplin note with id: {note_id} (confirmed after a slow reply)")
+            return note_id
+        log_error("❌ Timed out creating Joplin note.")
+        return None
     except Exception as e:
         # Joplin's API only accepts the token as a URL query parameter, and
         # requests includes the full URL in HTTPError / ConnectionError
         # messages. Redact it so the token never lands in the launchd logs.
         log_error(f"❌ Error creating Joplin note: {redact_joplin_token(str(e))}")
+        return None
 
 
 def redact_joplin_token(text: str) -> str:
@@ -355,7 +425,7 @@ def main():
     waiting_results = query_notion_waiting()
     waiting_actions = extract_action_names(waiting_results)
 
-    stalled_projects = query_stalled_projects()
+    stalled_projects, unchecked_projects = query_stalled_projects()
     unscheduled = unscheduled_count()
 
     contacts_needing_review = count_contacts_needing_review()
@@ -370,10 +440,23 @@ def main():
         and contacts_needing_review == 0
         and interactions_project_review == 0
     ):
+        if NOTION_ERRORS:
+            log_error(
+                f"❌ Could not fetch data from Notion ({len(NOTION_ERRORS)} error(s)); "
+                "no Joplin note created."
+            )
+            sys.exit(1)
         log("ℹ️ No actions or CRM items to send to Joplin today.")
         return
 
     sections = []
+
+    if NOTION_ERRORS:
+        sections.append(
+            "⚠️ _Some Notion data could not be fetched, so this note may be "
+            "incomplete. See logs/notojo.err.log._"
+        )
+        sections.append("---")
 
     if weekly_goals_md:
         sections.append(weekly_goals_md)
@@ -393,6 +476,12 @@ def main():
         sections.append("---")
         sections.append("🚨 **Stalled Projects** (No Next Step):")
         for p in stalled_projects:
+            sections.append(f"- {p}")
+
+    if unchecked_projects:
+        sections.append("---")
+        sections.append("⚠️ **Projects not checked for a Next Step** (Notion error):")
+        for p in unchecked_projects:
             sections.append(f"- {p}")
 
     if unscheduled > 0:
@@ -417,9 +506,15 @@ def main():
 
     today_str = datetime.now().strftime("%d-%m-%Y")
     title = f"Notion To Dos – {today_str}"
-    create_joplin_note(title, checklist_text)
+    note_id = create_joplin_note(title, checklist_text)
+    if not note_id:
+        log_error("❌ notojo.py finished without a Joplin note.")
+        sys.exit(1)
 
-    log("✅ notojo.py completed successfully and synced to Joplin.")
+    if NOTION_ERRORS:
+        log("⚠️ notojo.py synced to Joplin, but some Notion data was missing.")
+    else:
+        log("✅ notojo.py completed successfully and synced to Joplin.")
 
 
 if __name__ == "__main__":
